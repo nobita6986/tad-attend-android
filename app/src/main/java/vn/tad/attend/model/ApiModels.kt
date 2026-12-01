@@ -4,6 +4,25 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
+data class BranchInfo(
+    val id: Int,
+    val code: String,
+    val name: String,
+    val region: String = "",
+    val active: Boolean = true,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    @SerialName("allowed_radius_meters") val allowedRadiusMeters: Int? = null,
+    @SerialName("enforce_geofence") val enforceGeofence: Boolean = false,
+) {
+    val hasCoordinates: Boolean
+        get() = latitude != null && longitude != null
+
+    val hasEnforcedGeofence: Boolean
+        get() = enforceGeofence && hasCoordinates && (allowedRadiusMeters ?: 0) > 0
+}
+
+@Serializable
 data class DeviceInfo(
     @SerialName("device_id") val deviceId: String,
     val name: String,
@@ -14,6 +33,24 @@ data class DeviceInfo(
     @SerialName("model_version") val modelVersion: String,
     @SerialName("embedding_dimensions") val embeddingDimensions: Int = 128,
     @SerialName("min_score") val minScore: Double,
+    val branch: BranchInfo? = null,
+)
+
+@Serializable
+data class DeviceRegisterPayload(
+    @SerialName("hardware_id") val hardwareId: String,
+    val name: String? = null,
+    @SerialName("device_model") val deviceModel: String? = null,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    @SerialName("gps_accuracy_meters") val gpsAccuracyMeters: Double? = null,
+)
+
+@Serializable
+data class NearestBranchSummary(
+    val id: Int,
+    val code: String,
+    val name: String,
 )
 
 @Serializable
@@ -35,6 +72,8 @@ data class DeviceRegistrationResponse(
     val name: String? = null,
     val direction: String? = null,
     @SerialName("hardware_id") val hardwareId: String? = null,
+    @SerialName("nearest_branch") val nearestBranch: NearestBranchSummary? = null,
+    @SerialName("nearest_distance_meters") val nearestDistanceMeters: Double? = null,
 )
 
 @Serializable
@@ -74,6 +113,7 @@ data class EmployeeOption(
 data class EnrollmentOptionsResponse(
     val shifts: List<ShiftOption> = emptyList(),
     val employees: List<EmployeeOption> = emptyList(),
+    @SerialName("next_employee_code") val nextEmployeeCode: String = "",
 )
 
 @Serializable

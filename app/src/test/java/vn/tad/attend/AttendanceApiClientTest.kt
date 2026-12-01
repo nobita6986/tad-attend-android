@@ -5,11 +5,21 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import vn.tad.attend.data.ApiException
 import vn.tad.attend.data.AttendanceApiClient
+import vn.tad.attend.data.isOfflineNetworkError
+import java.io.IOException
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import javax.net.ssl.SSLHandshakeException
 
 class AttendanceApiClientTest {
     private lateinit var server: MockWebServer
@@ -191,5 +201,195 @@ class AttendanceApiClientTest {
         assertEquals("rejected", caught?.errorStatus)
         assertEquals("Bị từ chối", caught?.message)
         assertTrue(!(caught?.message.orEmpty().contains("HTTP", ignoreCase = true)))
+    }
+
+    @Test
+    fun parsesDeviceInfoBranchAndGeofenceFlags() = runTest {
+        val client = AttendanceApiClient(allowCleartextForTest = true)
+        val baseUrl = server.url("/").toString().trimEnd('/')
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "device_id": "d-10",
+                      "name": "Cổng Nhà máy",
+                      "direction": "both",
+                      "server_time": "2026-12-01T08:00:00Z",
+                      "model_id": "sface",
+                      "model_version": "2021dec",
+                      "embedding_dimensions": 128,
+                      "min_score": 0.42,
+                      "branch": {
+                        "id": 3,
+                        "code": "CN-BD",
+                        "name": "Chi nhánh Bình Dương",
+                        "region": "Miền Nam",
+                        "active": true,
+                        "latitude": 10.9804604,
+                        "longitude": 106.6518918,
+                        "allowed_radius_meters": 150,
+                        "enforce_geofence": true
+                      }
+                    }
+                    """.trimIndent(),
+                ),
+        )
+
+        val info = client.getDeviceInfo(baseUrl, "tok-branch")
+        val branch = info.branch
+        assertNotNull(branch)
+        assertEquals(3, branch!!.id)
+        assertEquals("CN-BD", branch.code)
+        assertEquals("Chi nhánh Bình Dương", branch.name)
+        assertEquals("Miền Nam", branch.region)
+        assertTrue(branch.active)
+        assertEquals(10.9804604, branch.latitude!!, 1e-7)
+        assertEquals(106.6518918, branch.longitude!!, 1e-7)
+        assertEquals(150, branch.allowedRadiusMeters)
+        assertTrue(branch.enforceGeofence)
+        assertTrue(branch.hasCoordinates)
+        assertTrue(branch.hasEnforcedGeofence)
+    }
+
+    @Test
+    fun registersDeviceWithGpsAndParsesNearestBranch() = runTest {
+        val client = AttendanceApiClient(allowCleartextForTest = true)
+        val baseUrl = server.url("/").toString().trimEnd('/')
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(202)
+                .setBody(
+                    """
+                    {
+                      "status": "pending",
+                      "device_id": "d-20",
+                      "name": "Máy cổng A",
+                      "hardware_id": "AND-AAAA-BBBB-CCCC-DDDD",
+                      "message": "Đang chờ duyệt",
+                      "nearest_branch": {
+                        "id": 5,
+                        "code": "CN-DN",
+                        "name": "Trại Đồng Nai"
+                      },
+                      "nearest_distance_meters": 42.5
+                    }
+                    """.trimIndent(),
+                ),
+        )
+
+        val res = client.registerByHardwareId(
+            baseUrl = baseUrl,
+            hardwareId = "and-aaaa-bbbb-cccc-dddd",
+            name = "Máy cổng A",
+            deviceModel = "Samsung SM-A556E",
+            latitude = 10.9574123,
+            longitude = 106.8426891,
+            gpsAccuracyMeters = 8.4,
+        )
+
+        assertEquals("pending", res.status)
+        assertNotNull(res.nearestBranch)
+        assertEquals(5, res.nearestBranch!!.id)
+        assertEquals("CN-DN", res.nearestBranch!!.code)
+        assertEquals("Trại Đồng Nai", res.nearestBranch!!.name)
+        assertEquals(42.5, res.nearestDistanceMeters!!, 1e-6)
+
+        val req = server.takeRequest()
+        assertEquals("/api/v1/devices/register", req.path)
+        val body = req.body.readUtf8()
+        assertTrue(body.contains("\"hardware_id\":\"AND-AAAA-BBBB-CCCC-DDDD\""))
+        assertTrue(body.contains("\"latitude\":10.9574123"))
+        assertTrue(body.contains("\"longitude\":106.8426891"))
+        assertTrue(body.contains("\"gps_accuracy_meters\":8.4"))
+    }
+
+    @Test
+    fun submitsAttendanceWithGpsAndOfflineFlagInMultipart() = runTest {
+        val client = AttendanceApiClient(allowCleartextForTest = true)
+        val baseUrl = server.url("/").toString().trimEnd('/')
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(201)
+                .setBody(
+                    """{"event_uuid":"evt-gps-1","employee_name":"Lê Văn C","direction":"in","recorded_at":"2026-12-01T08:05:00Z","review_state":"accepted","duplicate":false}""",
+                ),
+        )
+
+        val receipt = client.submitAttendance(
+            baseUrl = baseUrl,
+            token = "tok-gps",
+            employeeId = 42,
+            score = 0.812345,
+            evidenceJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()),
+            modelId = "sface",
+            modelVersion = "2021dec",
+            eventUuid = "evt-gps-1",
+            latitude = 10.7768891,
+            longitude = 106.7008062,
+            gpsAccuracyMeters = 12.345,
+            offline = true,
+        )
+
+        assertEquals("evt-gps-1", receipt.eventUuid)
+        assertEquals("accepted", receipt.reviewState)
+
+        val req = server.takeRequest()
+        assertEquals("/api/v1/attendance", req.path)
+        val bodyText = req.body.readUtf8()
+        assertTrue(Regex("""name="offline"\r\n(?:[^\r\n]+\r\n)*\r\n1""").containsMatchIn(bodyText))
+        assertTrue(Regex("""name="latitude"\r\n(?:[^\r\n]+\r\n)*\r\n10\.7768891""").containsMatchIn(bodyText))
+        assertTrue(Regex("""name="longitude"\r\n(?:[^\r\n]+\r\n)*\r\n106\.7008062""").containsMatchIn(bodyText))
+        assertTrue(Regex("""name="gps_accuracy_meters"\r\n(?:[^\r\n]+\r\n)*\r\n12\.35""").containsMatchIn(bodyText))
+    }
+
+    @Test
+    fun parsesNextEmployeeCodeFromEnrollmentOptions() = runTest {
+        val client = AttendanceApiClient(allowCleartextForTest = true)
+        val baseUrl = server.url("/").toString().trimEnd('/')
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """{"shifts":[],"employees":[],"next_employee_code":"NV0128"}""",
+                ),
+        )
+
+        val options = client.getEnrollmentOptions(baseUrl, "tok-enroll")
+        assertEquals("NV0128", options.nextEmployeeCode)
+        assertNull(options.employees.firstOrNull())
+    }
+
+    @Test
+    fun classifiesOfflineNetworkErrorsAccurately() {
+        assertTrue(isOfflineNetworkError(UnknownHostException("chamcong.tananhduong.com.vn")))
+        assertTrue(isOfflineNetworkError(ConnectException("Connection refused")))
+        assertTrue(isOfflineNetworkError(SocketTimeoutException("timeout")))
+        assertTrue(isOfflineNetworkError(NoRouteToHostException("no route")))
+        assertTrue(isOfflineNetworkError(IOException("unexpected EOF")))
+        assertTrue(
+            AttendanceApiClient.isOfflineNetworkError(
+                ApiException(null, "Không có mạng", isNetworkError = true, cause = UnknownHostException()),
+            ),
+        )
+        assertTrue(isOfflineNetworkError(RuntimeException("wrapped", SocketTimeoutException("slow"))))
+
+        assertFalse(isOfflineNetworkError(ApiException(400, "Bad request")))
+        assertFalse(isOfflineNetworkError(ApiException(403, "Outside geofence")))
+        assertFalse(isOfflineNetworkError(ApiException(422, "Validation error")))
+        assertFalse(isOfflineNetworkError(ApiException(500, "Server error")))
+        assertFalse(isOfflineNetworkError(SSLHandshakeException("cert mismatch")))
+        assertFalse(
+            isOfflineNetworkError(
+                ApiException(null, "SSL error", isNetworkError = false, cause = SSLHandshakeException("bad cert")),
+            ),
+        )
+        assertFalse(isOfflineNetworkError(ApiException(null, "Missing token", isNetworkError = false)))
+        assertFalse(isOfflineNetworkError(IllegalStateException("local bug")))
     }
 }

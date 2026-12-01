@@ -16,9 +16,18 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import vn.tad.attend.BuildConfig
+import vn.tad.attend.audio.AttendanceFeedback
 import vn.tad.attend.camera.AnalyzedFrame
 import vn.tad.attend.data.ApiException
 import vn.tad.attend.data.AttendanceApiClient
+import vn.tad.attend.data.OfflineQueueStore
+import vn.tad.attend.data.QueuedAttendanceRecord
+import vn.tad.attend.data.isOfflineNetworkError
+import vn.tad.attend.location.GeofenceEvaluation
+import vn.tad.attend.location.LocationSnapshot
+import vn.tad.attend.location.LocationTracker
+import vn.tad.attend.location.evaluateGeofence
+import vn.tad.attend.location.haversineMeters
 import vn.tad.attend.ml.FaceMath
 import vn.tad.attend.ml.LivenessStage
 import vn.tad.attend.ml.LivenessTracker
@@ -29,15 +38,19 @@ import vn.tad.attend.model.DeviceInfo
 import vn.tad.attend.model.EmployeeOption
 import vn.tad.attend.model.EnrolledPerson
 import vn.tad.attend.model.EnrollmentOptionsResponse
+import vn.tad.attend.model.NearestBranchSummary
 import vn.tad.attend.model.ShiftOption
 import vn.tad.attend.security.DeviceIdentity
 import vn.tad.attend.security.PinHash
 import vn.tad.attend.security.SecureStore
+import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 enum class AppMode { KIOSK, ENROLLMENT }
 
@@ -56,6 +69,13 @@ sealed class EnrollmentTarget {
     ) : EnrollmentTarget()
 }
 
+data class SuccessBanner(
+    val name: String,
+    val timeFormatted: String,
+    val isAccepted: Boolean = true,
+    val isOffline: Boolean = false,
+)
+
 data class AttendUiState(
     val mode: AppMode = AppMode.KIOSK,
     val isConnected: Boolean = false,
@@ -66,10 +86,14 @@ data class AttendUiState(
     val rosterCount: Int = 0,
     val availableShifts: List<ShiftOption> = emptyList(),
     val availableEmployees: List<EmployeeOption> = emptyList(),
+    val nextEmployeeCode: String = "",
     val headline: String = "Đang chuẩn bị...",
     val message: String = "Vui lòng đợi trong giây lát.",
     val livenessStage: LivenessStage = LivenessStage.WAITING_FOR_FACE,
     val lastReceipt: AttendanceReceipt? = null,
+    val recentSuccessBanner: SuccessBanner? = null,
+    val punchSuccessActive: Boolean = false,
+    val isWarning: Boolean = false,
     val isError: Boolean = false,
     val enrollmentSamples: Int = 0,
     val enrollmentRequired: Int = 5,
@@ -80,11 +104,23 @@ data class AttendUiState(
     val hardwareId: String = "",
     val deviceModelLabel: String = "",
     val registrationStatus: String? = null,
+    val nearestBranch: NearestBranchSummary? = null,
+    val nearestDistanceMeters: Double? = null,
     val serverUrl: String = BuildConfig.DEFAULT_SERVER_URL,
     val hasToken: Boolean = false,
     val adminPinSet: Boolean = false,
     val adminUnlocked: Boolean = false,
     val pinError: String? = null,
+    val locationSnapshot: LocationSnapshot? = null,
+    val hasLocationPermission: Boolean = false,
+    val isLocationEnabled: Boolean = false,
+    val geofenceEvaluation: GeofenceEvaluation = GeofenceEvaluation.NotEnforced,
+    val currentDistanceMeters: Double? = null,
+    val pendingOfflineCount: Int = 0,
+    val isFlushingOffline: Boolean = false,
+    val voiceGreetingEnabled: Boolean = true,
+    val hapticSuccessNonce: Int = 0,
+    val hapticErrorNonce: Int = 0,
 )
 
 class AttendanceViewModel(application: Application) : AndroidViewModel(application) {
@@ -93,6 +129,9 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
     private val deviceModelLabel: String = DeviceIdentity.getDeviceModelLabel()
     private val api = AttendanceApiClient()
     private val liveness = LivenessTracker()
+    private val locationTracker = LocationTracker(application)
+    private val offlineQueueStore = OfflineQueueStore(File(application.filesDir, "offline_queue"))
+    private val feedback = AttendanceFeedback(application)
 
     private val _ui = MutableStateFlow(
         AttendUiState(
@@ -101,6 +140,11 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
             serverUrl = store.getServerUrl(),
             hasToken = store.hasDeviceToken(),
             adminPinSet = store.hasAdminPin(),
+            hasLocationPermission = locationTracker.hasPermission.value,
+            isLocationEnabled = locationTracker.isLocationEnabled.value,
+            locationSnapshot = locationTracker.location.value,
+            pendingOfflineCount = offlineQueueStore.countFlow.value,
+            voiceGreetingEnabled = store.voiceGreetingEnabled,
         ),
     )
     val ui: StateFlow<AttendUiState> = _ui.asStateFlow()
@@ -117,6 +161,7 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
     private var holdFeedbackUntilMs = 0L
 
     private var autoResetJob: Job? = null
+    private var successBannerJob: Job? = null
     private var pendingPollJob: Job? = null
 
     private var activeEnrollmentTarget: EnrollmentTarget? = null
@@ -125,10 +170,102 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
     private var pinBlockedUntilMs = 0L
 
     init {
+        observeServices()
+        locationTracker.startUpdates()
         viewModelScope.launch {
             initModelAndConnect()
         }
     }
+
+    private fun observeServices() {
+        viewModelScope.launch {
+            locationTracker.location.collect { snapshot ->
+                _ui.update { prev ->
+                    val (eval, dist) = computeGeofence(snapshot, prev.deviceInfo)
+                    prev.copy(
+                        locationSnapshot = snapshot,
+                        geofenceEvaluation = eval,
+                        currentDistanceMeters = dist,
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            locationTracker.hasPermission.collect { granted ->
+                _ui.update { it.copy(hasLocationPermission = granted) }
+            }
+        }
+        viewModelScope.launch {
+            locationTracker.isLocationEnabled.collect { enabled ->
+                _ui.update { it.copy(isLocationEnabled = enabled) }
+            }
+        }
+        viewModelScope.launch {
+            offlineQueueStore.countFlow.collect { count ->
+                _ui.update { it.copy(pendingOfflineCount = count) }
+            }
+        }
+    }
+
+    private fun computeGeofence(
+        snapshot: LocationSnapshot?,
+        info: DeviceInfo?,
+    ): Pair<GeofenceEvaluation, Double?> {
+        val branch = info?.branch
+        val eval = evaluateGeofence(
+            snapshot = snapshot,
+            branchLat = branch?.latitude,
+            branchLon = branch?.longitude,
+            allowedRadiusMeters = branch?.allowedRadiusMeters,
+            enforceGeofence = branch?.enforceGeofence == true,
+        )
+        val dist = if (snapshot != null && branch?.latitude != null && branch.longitude != null) {
+            haversineMeters(snapshot.latitude, snapshot.longitude, branch.latitude, branch.longitude)
+        } else {
+            null
+        }
+        return eval to dist
+    }
+
+    fun onAppResumed() {
+        locationTracker.refreshPermissionAndProviderState()
+        if (locationTracker.hasPermission.value) {
+            locationTracker.startUpdates()
+            locationTracker.requestSingleRefresh()
+        }
+    }
+
+    fun onAppStopped() {
+        locationTracker.stopUpdates()
+    }
+
+    fun onLocationPermissionResult(granted: Boolean) {
+        locationTracker.refreshPermissionAndProviderState()
+        if (granted) {
+            locationTracker.startUpdates()
+            locationTracker.requestSingleRefresh()
+        }
+    }
+
+    fun refreshLocation() {
+        locationTracker.refreshPermissionAndProviderState()
+        locationTracker.startUpdates()
+        locationTracker.requestSingleRefresh()
+    }
+
+    fun setVoiceGreetingEnabled(enabled: Boolean) {
+        store.voiceGreetingEnabled = enabled
+        _ui.update { it.copy(voiceGreetingEnabled = enabled) }
+    }
+
+    fun clearPinError() {
+        if (_ui.value.pinError != null) {
+            _ui.update { it.copy(pinError = null) }
+        }
+    }
+
+    private fun defaultKioskHeadline(): String =
+        if (roster.isEmpty()) "Chưa có khuôn mặt đăng ký" else "Sẵn sàng chấm công"
 
     private suspend fun initModelAndConnect() {
         val loaded = withContext(Dispatchers.Default) {
@@ -153,6 +290,7 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                     modelStatus = "Chưa sẵn sàng",
                     headline = "Không thể khởi động nhận diện",
                     message = "Vui lòng đóng ứng dụng mở lại hoặc báo quản lý kiểm tra.",
+                    isWarning = false,
                     isError = true,
                 )
             }
@@ -168,17 +306,20 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                         isConnected = false,
                         headline = "Chưa sẵn sàng nhận diện",
                         message = "Vui lòng đóng ứng dụng mở lại hoặc báo quản lý.",
+                        isWarning = false,
                         isError = true,
                     )
                 }
                 return@launch
             }
+            locationTracker.startUpdates()
             val url = store.getServerUrl()
             _ui.update {
                 it.copy(
                     isConnecting = true,
                     headline = "Đang kết nối...",
                     message = "Đang kiểm tra kết nối máy chấm công...",
+                    isWarning = false,
                     isError = false,
                 )
             }
@@ -225,34 +366,45 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
             }.onSuccess { (info, people, options) ->
                 roster = people
                 autoResetJob?.cancel()
+                successBannerJob?.cancel()
                 pendingPollJob?.cancel()
                 liveness.reset()
                 holdFeedbackUntilMs = 0L
                 enrollmentVectors.clear()
                 activeEnrollmentTarget = null
-                _ui.update {
-                    it.copy(
+                _ui.update { prev ->
+                    val (eval, dist) = computeGeofence(prev.locationSnapshot, info)
+                    prev.copy(
                         mode = AppMode.KIOSK,
                         isConnected = true,
                         isConnecting = false,
                         registrationStatus = "approved",
+                        nearestBranch = null,
+                        nearestDistanceMeters = null,
                         deviceInfo = info,
+                        geofenceEvaluation = eval,
+                        currentDistanceMeters = dist,
                         rosterCount = people.size,
                         availableShifts = options.shifts,
                         availableEmployees = sortEmployeesForEnrollment(options.employees),
-                        headline = "Chấm công · ${info.name}",
+                        nextEmployeeCode = options.nextEmployeeCode,
+                        headline = defaultKioskHeadline(),
                         message = if (people.isEmpty()) {
                             "Máy đã sẵn sàng nhưng chưa có khuôn mặt nhân viên nào."
                         } else {
                             "Mời bạn đưa khuôn mặt vào khung, chớp mắt hoặc quay nhẹ đầu."
                         },
                         lastReceipt = null,
+                        recentSuccessBanner = null,
+                        punchSuccessActive = false,
                         livenessStage = LivenessStage.WAITING_FOR_FACE,
+                        isWarning = false,
                         isError = false,
                         enrollmentActive = false,
                         enrollmentSamples = 0,
                     )
                 }
+                flushOfflineQueue()
             }.onFailure { err ->
                 applyActivationError(err)
             }
@@ -264,6 +416,20 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
             store.setServerUrl(serverUrlOverride.trim().trimEnd('/'))
             _ui.update { it.copy(serverUrl = store.getServerUrl()) }
         }
+        val loc = locationTracker.location.value
+        if (loc == null) {
+            refreshLocation()
+            _ui.update {
+                it.copy(
+                    headline = "Chưa xác định được vị trí",
+                    message = "Hãy đứng tại trụ sở chi nhánh, bật Định vị (GPS) rồi thử lại.",
+                    isWarning = true,
+                    isError = false,
+                    hapticErrorNonce = it.hapticErrorNonce + 1,
+                )
+            }
+            return
+        }
         val url = store.getServerUrl()
         viewModelScope.launch {
             pendingPollJob?.cancel()
@@ -272,6 +438,7 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                     isConnecting = true,
                     headline = "Đang gửi yêu cầu đăng ký...",
                     message = "Vui lòng đợi trong giây lát...",
+                    isWarning = false,
                     isError = false,
                 )
             }
@@ -281,21 +448,43 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                     hardwareId = hardwareId,
                     name = customName,
                     deviceModel = deviceModelLabel,
+                    latitude = loc.latitude,
+                    longitude = loc.longitude,
+                    gpsAccuracyMeters = loc.accuracyMeters,
                 )
             }.onSuccess { resp ->
                 if (resp.status == "approved" && !resp.token.isNullOrBlank()) {
                     store.setDeviceToken(resp.token)
-                    _ui.update { it.copy(hasToken = true, registrationStatus = "approved") }
+                    _ui.update {
+                        it.copy(
+                            hasToken = true,
+                            registrationStatus = "approved",
+                            nearestBranch = null,
+                            nearestDistanceMeters = null,
+                        )
+                    }
                     connect()
                 } else {
+                    val nb = resp.nearestBranch
+                    val dist = resp.nearestDistanceMeters
+                    val pendingMessage = if (nb != null && dist != null) {
+                        "Đã gửi yêu cầu (gần ${nb.name}, cách ${dist.roundToInt()} m). Chờ Quản lý duyệt..."
+                    } else {
+                        resp.message?.takeIf { it.isNotBlank() }
+                            ?: "Đã gửi yêu cầu đăng ký máy. Vui lòng báo quản lý bấm Đồng ý, máy sẽ tự kết nối ngay."
+                    }
                     _ui.update {
                         it.copy(
                             isConnected = false,
                             isConnecting = false,
                             registrationStatus = "pending",
+                            nearestBranch = nb,
+                            nearestDistanceMeters = dist,
                             headline = "Đang chờ quản lý duyệt",
-                            message = "Đã gửi yêu cầu đăng ký máy. Vui lòng báo quản lý bấm Đồng ý, máy sẽ tự kết nối ngay.",
+                            message = pendingMessage,
+                            isWarning = false,
                             isError = false,
+                            hapticSuccessNonce = it.hapticSuccessNonce + 1,
                         )
                     }
                     startPendingApprovalPolling()
@@ -315,6 +504,7 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                     isConnecting = true,
                     headline = "Đang kết nối máy chấm công...",
                     message = "Vui lòng đợi trong giây lát...",
+                    isWarning = false,
                     isError = false,
                 )
             }
@@ -346,8 +536,16 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
             else -> "Chưa kết nối được" to true
         }
         val msg = when (status) {
-            "unregistered" -> "Bấm nút 'Đăng ký thiết bị' bên dưới rồi báo quản lý bấm Đồng ý."
-            "pending" -> "Vui lòng báo quản lý bấm Đồng ý. Máy sẽ tự mở chấm công ngay sau khi duyệt."
+            "unregistered" -> "Đứng tại trụ sở chi nhánh, xác định vị trí rồi bấm 'Gửi yêu cầu kích hoạt máy'."
+            "pending" -> {
+                val nb = _ui.value.nearestBranch
+                val dist = _ui.value.nearestDistanceMeters
+                if (nb != null && dist != null) {
+                    "Đã gửi yêu cầu (gần ${nb.name}, cách ${dist.roundToInt()} m). Chờ Quản lý duyệt..."
+                } else {
+                    "Vui lòng báo quản lý bấm Đồng ý. Máy sẽ tự mở chấm công ngay sau khi duyệt."
+                }
+            }
             "rejected" -> "Quản lý đã từ chối máy này. Bạn có thể bấm 'Gửi đăng ký lại' hoặc báo quản lý."
             "revoked" -> "Vui lòng liên hệ quản lý để mở lại máy chấm công này."
             else -> friendlyError(err, "Vui lòng kiểm tra lại kết nối mạng và thử lại.")
@@ -359,6 +557,7 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                 registrationStatus = status,
                 headline = headline,
                 message = msg,
+                isWarning = status == "pending" || status == "unregistered",
                 isError = isErr,
             )
         }
@@ -428,6 +627,7 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
             }.onSuccess { (people, options) ->
                 roster = people
                 autoResetJob?.cancel()
+                successBannerJob?.cancel()
                 liveness.reset()
                 holdFeedbackUntilMs = 0L
                 _ui.update { prev ->
@@ -435,20 +635,95 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                         rosterCount = people.size,
                         availableShifts = options?.shifts ?: prev.availableShifts,
                         availableEmployees = options?.employees?.let(::sortEmployeesForEnrollment) ?: prev.availableEmployees,
+                        nextEmployeeCode = options?.nextEmployeeCode?.takeIf { it.isNotBlank() } ?: prev.nextEmployeeCode,
                         lastReceipt = null,
+                        recentSuccessBanner = null,
+                        punchSuccessActive = false,
                         livenessStage = LivenessStage.WAITING_FOR_FACE,
-                        headline = prev.deviceInfo?.let { "Chấm công · ${it.name}" } ?: prev.headline,
-                        message = "Đã làm mới danh sách (${people.size} nhân viên). Sẵn sàng chấm công.",
+                        headline = defaultKioskHeadline(),
+                        message = if (people.isEmpty()) {
+                            "Máy đã sẵn sàng nhưng chưa có khuôn mặt nhân viên nào."
+                        } else {
+                            "Đã cập nhật danh sách nhân viên. Sẵn sàng chấm công."
+                        },
+                        isWarning = false,
                         isError = false,
                     )
                 }
+                flushOfflineQueue()
             }.onFailure { err ->
                 _ui.update {
                     it.copy(
                         message = friendlyError(err, "Không thể cập nhật danh sách nhân viên. Kiểm tra lại mạng."),
+                        isWarning = false,
                         isError = true,
                     )
                 }
+            }
+        }
+    }
+
+    fun flushOfflineQueue() {
+        if (_ui.value.isFlushingOffline) return
+        val info = _ui.value.deviceInfo ?: return
+        val token = store.getDeviceToken()
+        if (token.isNullOrBlank()) return
+
+        viewModelScope.launch {
+            if (_ui.value.isFlushingOffline) return@launch
+            val pending = withContext(Dispatchers.IO) { offlineQueueStore.listPending() }
+            if (pending.isEmpty()) return@launch
+
+            _ui.update { it.copy(isFlushingOffline = true) }
+            try {
+                val url = store.getServerUrl()
+                for (record in pending) {
+                    val photo = withContext(Dispatchers.IO) { offlineQueueStore.readPhoto(record) }
+                    if (photo == null) {
+                        withContext(Dispatchers.IO) { offlineQueueStore.remove(record.eventUuid) }
+                        continue
+                    }
+                    val capturedAt = runCatching { Instant.parse(record.capturedAtIso) }
+                        .getOrDefault(Instant.now())
+                    val result = runCatching {
+                        api.submitAttendance(
+                            baseUrl = url,
+                            token = token,
+                            employeeId = record.employeeId,
+                            score = record.matchScore,
+                            evidenceJpeg = photo,
+                            modelId = info.modelId,
+                            modelVersion = info.modelVersion,
+                            capturedAt = capturedAt,
+                            eventUuid = record.eventUuid,
+                            latitude = record.latitude,
+                            longitude = record.longitude,
+                            gpsAccuracyMeters = record.gpsAccuracyMeters,
+                            offline = true,
+                        )
+                    }
+                    if (result.isSuccess) {
+                        withContext(Dispatchers.IO) { offlineQueueStore.remove(record.eventUuid) }
+                    } else {
+                        val err = result.exceptionOrNull()
+                        if (err != null && isOfflineNetworkError(err)) {
+                            // Still offline: stop and retry when connection returns.
+                            break
+                        }
+                        val statusCode = (err as? ApiException)?.statusCode
+                        val isPermanentClientRejection =
+                            statusCode != null && statusCode in 400..499 && statusCode != 401 && statusCode != 429
+                        if (isPermanentClientRejection) {
+                            // Remove rejected/duplicate record so it doesn't block subsequent punches.
+                            withContext(Dispatchers.IO) { offlineQueueStore.remove(record.eventUuid) }
+                        } else {
+                            // Transient 5xx, 401 token expiry, 429 rate-limit, or SSL issue: retry later.
+                            break
+                        }
+                    }
+                }
+            } finally {
+                _ui.update { it.copy(isFlushingOffline = false) }
             }
         }
     }
@@ -457,20 +732,42 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
         val now = SystemClock.elapsedRealtime()
         if (now < pinBlockedUntilMs) {
             val sec = ((pinBlockedUntilMs - now) / 1000L) + 1L
-            _ui.update { it.copy(pinError = "Đã khóa tạm thời. Thử lại sau ${sec}s.") }
+            _ui.update {
+                it.copy(
+                    pinError = "Đã khóa tạm thời. Thử lại sau ${sec}s.",
+                    hapticErrorNonce = it.hapticErrorNonce + 1,
+                )
+            }
             return
         }
 
         if (!store.hasAdminPin()) {
             if (pin.length < PinHash.MIN_LENGTH || pin != confirmPin) {
-                _ui.update { it.copy(pinError = "Mã PIN cần ít nhất 6 ký tự và hai lần nhập phải khớp nhau.") }
+                _ui.update {
+                    it.copy(
+                        pinError = "Mã PIN xác nhận chưa khớp. Vui lòng nhập lại.",
+                        hapticErrorNonce = it.hapticErrorNonce + 1,
+                    )
+                }
                 return
             }
             if (!store.saveAdminPin(pin)) {
-                _ui.update { it.copy(pinError = "Không lưu được mã PIN.") }
+                _ui.update {
+                    it.copy(
+                        pinError = "Không lưu được mã PIN.",
+                        hapticErrorNonce = it.hapticErrorNonce + 1,
+                    )
+                }
                 return
             }
-            _ui.update { it.copy(adminPinSet = true, adminUnlocked = true, pinError = null) }
+            _ui.update {
+                it.copy(
+                    adminPinSet = true,
+                    adminUnlocked = true,
+                    pinError = null,
+                    hapticSuccessNonce = it.hapticSuccessNonce + 1,
+                )
+            }
             return
         }
 
@@ -479,15 +776,31 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
             if (failedPinAttempts >= 5) {
                 pinBlockedUntilMs = now + 60_000L
                 failedPinAttempts = 0
-                _ui.update { it.copy(pinError = "Nhập sai 5 lần. Khóa tạm thời 60 giây.") }
+                _ui.update {
+                    it.copy(
+                        pinError = "Nhập sai 5 lần. Khóa tạm thời 60 giây.",
+                        hapticErrorNonce = it.hapticErrorNonce + 1,
+                    )
+                }
             } else {
-                _ui.update { it.copy(pinError = "Mã PIN không đúng (lần $failedPinAttempts/5).") }
+                _ui.update {
+                    it.copy(
+                        pinError = "Mã PIN không đúng (lần $failedPinAttempts/5).",
+                        hapticErrorNonce = it.hapticErrorNonce + 1,
+                    )
+                }
             }
             return
         }
 
         failedPinAttempts = 0
-        _ui.update { it.copy(adminUnlocked = true, pinError = null) }
+        _ui.update {
+            it.copy(
+                adminUnlocked = true,
+                pinError = null,
+                hapticSuccessNonce = it.hapticSuccessNonce + 1,
+            )
+        }
     }
 
     fun lockAdmin() {
@@ -586,6 +899,7 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                 enrollmentSamples = 0,
                 enrollmentStatus = "Đã hủy phiên chụp mẫu.",
                 enrollmentError = false,
+                headline = if (it.isConnected) defaultKioskHeadline() else it.headline,
             )
         }
     }
@@ -718,6 +1032,7 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                 }.onSuccess { (resp, updatedRoster, updatedOptions) ->
                     roster = updatedRoster
                     liveness.reset()
+                    feedback.playChime()
                     _ui.update { prev ->
                         prev.copy(
                             mode = AppMode.KIOSK,
@@ -727,11 +1042,14 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                             rosterCount = updatedRoster.size,
                             availableShifts = updatedOptions?.shifts ?: prev.availableShifts,
                             availableEmployees = updatedOptions?.employees?.let(::sortEmployeesForEnrollment) ?: prev.availableEmployees,
+                            nextEmployeeCode = updatedOptions?.nextEmployeeCode?.takeIf { it.isNotBlank() } ?: prev.nextEmployeeCode,
                             enrollmentStatus = "Đã lưu & đăng ký khuôn mặt cho ${resp.code} · ${resp.fullName}! Có thể chấm công ngay.",
                             enrollmentError = false,
-                            headline = "Chấm công · ${info?.name.orEmpty()}",
-                            message = "Đã đồng bộ ${updatedRoster.size} nhân viên. Đưa khuôn mặt vào khung và quay nhẹ đầu.",
+                            headline = defaultKioskHeadline(),
+                            message = "Đã lưu khuôn mặt cho ${resp.fullName}. Sẵn sàng chấm công.",
+                            isWarning = false,
                             isError = false,
+                            hapticSuccessNonce = prev.hapticSuccessNonce + 1,
                         )
                     }
                 }.onFailure { err ->
@@ -743,6 +1061,7 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                             enrollmentSamples = 0,
                             enrollmentStatus = friendlyError(err, "Chưa lưu được thông tin nhân viên. Vui lòng thử lại."),
                             enrollmentError = true,
+                            hapticErrorNonce = it.hapticErrorNonce + 1,
                         )
                     }
                 }
@@ -779,19 +1098,17 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
             val holdingFeedback = frame.timestampMs < holdFeedbackUntilMs
             _ui.update { prev ->
                 val keepSuccessCard = update.stage == LivenessStage.COOLDOWN_WAIT_LEAVE
-                val preserveBanner = (keepSuccessCard && prev.lastReceipt != null) ||
+                val preserveBanner = (keepSuccessCard && (prev.lastReceipt != null || prev.punchSuccessActive)) ||
                     (holdingFeedback && update.stage != LivenessStage.MULTIPLE_FACES)
                 val shouldResetHeader = update.autoResetJustTriggered ||
                     (update.stage == LivenessStage.WAITING_FOR_FACE && !holdingFeedback)
                 prev.copy(
                     livenessStage = update.stage,
                     message = if (preserveBanner) prev.message else update.prompt,
-                    headline = if (shouldResetHeader) {
-                        prev.deviceInfo?.let { "Chấm công · ${it.name}" } ?: prev.headline
-                    } else {
-                        prev.headline
-                    },
+                    headline = if (shouldResetHeader) defaultKioskHeadline() else prev.headline,
                     lastReceipt = if (shouldResetHeader) null else prev.lastReceipt,
+                    punchSuccessActive = if (shouldResetHeader) false else prev.punchSuccessActive,
+                    isWarning = if (preserveBanner) prev.isWarning else false,
                     isError = if (preserveBanner) prev.isError else update.stage == LivenessStage.MULTIPLE_FACES,
                 )
             }
@@ -803,6 +1120,7 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
             it.copy(
                 livenessStage = LivenessStage.READY_TO_CAPTURE,
                 message = update.prompt,
+                isWarning = false,
                 isError = false,
             )
         }
@@ -839,6 +1157,7 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                         it.copy(
                             livenessStage = LivenessStage.LOOK_STRAIGHT,
                             message = "Ảnh hơi mờ, vui lòng giữ yên mặt nhìn thẳng...",
+                            isWarning = false,
                             isError = false,
                         )
                     }
@@ -848,7 +1167,10 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                         it.copy(
                             headline = "Chưa chụp rõ khuôn mặt",
                             message = "Vui lòng đứng đủ sáng, nhìn thẳng vào camera và thử lại.",
+                            punchSuccessActive = false,
+                            isWarning = false,
                             isError = true,
+                            hapticErrorNonce = it.hapticErrorNonce + 1,
                         )
                     }
                 }
@@ -856,8 +1178,93 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                 return@launch
             }
 
+            // P0.1: Enforce branch geofence early before matching/uploading.
+            val loc = locationTracker.location.value
+            val branch = info.branch
+            val allowedRadius = branch?.allowedRadiusMeters
+            if (branch != null &&
+                branch.enforceGeofence &&
+                branch.latitude != null &&
+                branch.longitude != null &&
+                allowedRadius != null &&
+                allowedRadius > 0
+            ) {
+                when (
+                    val eval = evaluateGeofence(
+                        snapshot = loc,
+                        branchLat = branch.latitude,
+                        branchLon = branch.longitude,
+                        allowedRadiusMeters = allowedRadius,
+                        enforceGeofence = true,
+                    )
+                ) {
+                    is GeofenceEvaluation.Locating -> {
+                        locationTracker.requestSingleRefresh()
+                        liveness.reset()
+                        holdFeedbackUntilMs = SystemClock.elapsedRealtime() + 3_000L
+                        _ui.update {
+                            it.copy(
+                                livenessStage = LivenessStage.WAITING_FOR_FACE,
+                                lastReceipt = null,
+                                recentSuccessBanner = null,
+                                punchSuccessActive = false,
+                                headline = "Chưa có tín hiệu định vị",
+                                message = "Chưa xác định được vị trí. Vui lòng bật Định vị (GPS) trên điện thoại.",
+                                isWarning = true,
+                                isError = false,
+                                hapticErrorNonce = it.hapticErrorNonce + 1,
+                            )
+                        }
+                        busyProcessing = false
+                        return@launch
+                    }
+
+                    is GeofenceEvaluation.Outside -> {
+                        liveness.reset()
+                        holdFeedbackUntilMs = SystemClock.elapsedRealtime() + 3_500L
+                        _ui.update {
+                            it.copy(
+                                livenessStage = LivenessStage.WAITING_FOR_FACE,
+                                lastReceipt = null,
+                                recentSuccessBanner = null,
+                                punchSuccessActive = false,
+                                headline = "Ngoài khu vực chi nhánh",
+                                message = "Bạn đang cách ${branch.name} khoảng ${eval.distanceMeters.roundToInt()} m (cho phép tối đa $allowedRadius m).",
+                                isWarning = false,
+                                isError = true,
+                                hapticErrorNonce = it.hapticErrorNonce + 1,
+                            )
+                        }
+                        busyProcessing = false
+                        return@launch
+                    }
+
+                    else -> Unit
+                }
+            }
+
             val faceData = extracted.getOrThrow()
             when (val match = FaceMath.matchRoster(faceData.embedding, roster, info.minScore)) {
+                is MatchOutcome.Ambiguous -> {
+                    // P1.6: Stop retry immediately and warn about two overlapping profiles.
+                    liveness.reset()
+                    holdFeedbackUntilMs = SystemClock.elapsedRealtime() + 4_000L
+                    _ui.update {
+                        it.copy(
+                            livenessStage = LivenessStage.WAITING_FOR_FACE,
+                            lastReceipt = null,
+                            recentSuccessBanner = null,
+                            punchSuccessActive = false,
+                            headline = "Trùng khuôn mặt 2 hồ sơ",
+                            message = "Khuôn mặt trùng giữa ${match.first.person.fullName} và ${match.second.person.fullName}. Vui lòng xóa/đăng ký lại để tách riêng.",
+                            isWarning = true,
+                            isError = false,
+                            hapticErrorNonce = it.hapticErrorNonce + 1,
+                        )
+                    }
+                    busyProcessing = false
+                }
+
                 is MatchOutcome.Uncertain -> {
                     val canRetry = if (roster.isEmpty()) {
                         liveness.reset()
@@ -870,6 +1277,7 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                             it.copy(
                                 livenessStage = LivenessStage.LOOK_STRAIGHT,
                                 message = "Giữ yên khuôn mặt nhìn thẳng vào camera...",
+                                isWarning = false,
                                 isError = false,
                             )
                         }
@@ -884,7 +1292,11 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                                     "Vui lòng đứng đủ sáng, nhìn thẳng vào camera và thử lại."
                                 },
                                 lastReceipt = null,
+                                recentSuccessBanner = null,
+                                punchSuccessActive = false,
+                                isWarning = false,
                                 isError = true,
+                                hapticErrorNonce = it.hapticErrorNonce + 1,
                             )
                         }
                     }
@@ -899,6 +1311,8 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                         "male" -> "anh"
                         else -> "anh/chị"
                     }
+                    // P0.3: Generate stable event_uuid BEFORE API call for exact backend deduplication.
+                    val eventUuid = UUID.randomUUID().toString()
                     runCatching {
                         api.submitAttendance(
                             baseUrl = store.getServerUrl(),
@@ -909,54 +1323,129 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                             modelId = info.modelId,
                             modelVersion = info.modelVersion,
                             capturedAt = capturedAt,
+                            eventUuid = eventUuid,
+                            latitude = loc?.latitude,
+                            longitude = loc?.longitude,
+                            gpsAccuracyMeters = loc?.accuracyMeters,
+                            offline = false,
                         )
                     }.onSuccess { receipt ->
                         val nowMs = SystemClock.elapsedRealtime()
                         liveness.markPunchCompleted(nowMs)
                         holdFeedbackUntilMs = 0L
-                        scheduleAutoResetAfterPunch()
-                        val formatted = formatVnTime(receipt.recordedAt)
-                        val headlineText = if (receipt.reviewState == "accepted") {
+                        val formattedFull = formatVnTime(receipt.recordedAt)
+                        val formattedShort = formatVnShortTime(receipt.recordedAt)
+                        val accepted = receipt.reviewState == "accepted"
+                        val headlineText = if (accepted) {
                             if (receipt.direction == "both") "Chấm công thành công"
                             else "Chấm công thành công (${directionLabel(receipt.direction)})"
                         } else {
                             "Đã ghi nhận — chờ xác nhận"
                         }
+                        // P1.5: Play chime + Vietnamese voice greeting + haptic + 4s green pill & card.
+                        feedback.playSuccess(receipt.employeeName, store.voiceGreetingEnabled)
                         _ui.update {
                             it.copy(
                                 livenessStage = LivenessStage.COOLDOWN_WAIT_LEAVE,
                                 lastReceipt = receipt,
+                                recentSuccessBanner = SuccessBanner(
+                                    name = receipt.employeeName,
+                                    timeFormatted = formattedShort,
+                                    isAccepted = accepted,
+                                    isOffline = false,
+                                ),
+                                punchSuccessActive = accepted,
                                 headline = headlineText,
-                                message = "Xin chào $salutation ${receipt.employeeName}! Đã chấm công lúc $formatted.",
+                                message = "Xin chào $salutation ${receipt.employeeName}! Đã chấm công lúc $formattedFull.",
+                                isWarning = !accepted,
                                 isError = false,
+                                hapticSuccessNonce = it.hapticSuccessNonce + 1,
                             )
                         }
+                        scheduleSuccessBannerClear()
+                        scheduleAutoResetAfterPunch()
+                        flushOfflineQueue()
                     }.onFailure { err ->
                         val nowMs = SystemClock.elapsedRealtime()
-                        val isCooldown = (err as? ApiException)?.statusCode == 409
-                        if (isCooldown) {
+                        if (isOfflineNetworkError(err)) {
+                            // P0.3: Persist punch offline with fixed eventUuid for automatic sync later.
+                            val record = QueuedAttendanceRecord(
+                                eventUuid = eventUuid,
+                                employeeId = person.id,
+                                employeeName = person.fullName,
+                                direction = info.direction,
+                                matchScore = score,
+                                capturedAtIso = capturedAt.toString(),
+                                latitude = loc?.latitude,
+                                longitude = loc?.longitude,
+                                gpsAccuracyMeters = loc?.accuracyMeters,
+                                photoFileName = "$eventUuid.jpg",
+                            )
+                            withContext(Dispatchers.IO) {
+                                offlineQueueStore.enqueue(record, faceData.evidenceJpeg)
+                            }
+                            val formattedShort = formatVnShortTime(capturedAt.toString())
                             liveness.markPunchCompleted(nowMs)
+                            holdFeedbackUntilMs = 0L
+                            feedback.playSuccess(person.fullName, store.voiceGreetingEnabled)
+                            _ui.update {
+                                it.copy(
+                                    livenessStage = LivenessStage.COOLDOWN_WAIT_LEAVE,
+                                    lastReceipt = null,
+                                    recentSuccessBanner = SuccessBanner(
+                                        name = person.fullName,
+                                        timeFormatted = formattedShort,
+                                        isAccepted = true,
+                                        isOffline = true,
+                                    ),
+                                    punchSuccessActive = true,
+                                    headline = "Đã lưu tạm (mất mạng)",
+                                    message = "Đã lưu tạm (mất mạng) · Xin chào anh/chị ${person.fullName}, máy sẽ tự gửi khi có mạng.",
+                                    isWarning = false,
+                                    isError = false,
+                                    hapticSuccessNonce = it.hapticSuccessNonce + 1,
+                                )
+                            }
+                            scheduleSuccessBannerClear()
                             scheduleAutoResetAfterPunch()
                         } else {
-                            liveness.reset()
-                        }
-                        holdFeedbackUntilMs = nowMs + 2_500L
-                        _ui.update {
-                            it.copy(
-                                lastReceipt = null,
-                                headline = if (isCooldown) "Bạn vừa chấm công rồi" else "Chưa gửi được chấm công",
-                                message = if (isCooldown) {
-                                    "Hệ thống đã ghi nhận lượt chấm công trước đó của $salutation ${person.fullName}."
-                                } else {
-                                    friendlyError(err, "Mạng đang không ổn định, vui lòng thử lại sau vài giây.")
-                                },
-                                isError = !isCooldown,
-                            )
+                            val isCooldown = (err as? ApiException)?.statusCode == 409
+                            if (isCooldown) {
+                                liveness.markPunchCompleted(nowMs)
+                                scheduleAutoResetAfterPunch()
+                            } else {
+                                liveness.reset()
+                            }
+                            holdFeedbackUntilMs = nowMs + 2_500L
+                            _ui.update {
+                                it.copy(
+                                    lastReceipt = null,
+                                    recentSuccessBanner = null,
+                                    punchSuccessActive = false,
+                                    headline = if (isCooldown) "Bạn vừa chấm công rồi" else "Chưa gửi được chấm công",
+                                    message = if (isCooldown) {
+                                        "Hệ thống đã ghi nhận lượt chấm công trước đó của $salutation ${person.fullName}."
+                                    } else {
+                                        friendlyError(err, "Mạng đang không ổn định, vui lòng thử lại sau vài giây.")
+                                    },
+                                    isWarning = isCooldown,
+                                    isError = !isCooldown,
+                                    hapticErrorNonce = it.hapticErrorNonce + 1,
+                                )
+                            }
                         }
                     }
                     busyProcessing = false
                 }
             }
+        }
+    }
+
+    private fun scheduleSuccessBannerClear() {
+        successBannerJob?.cancel()
+        successBannerJob = viewModelScope.launch {
+            delay(4_000L)
+            _ui.update { it.copy(recentSuccessBanner = null) }
         }
     }
 
@@ -971,8 +1460,11 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
                     prev.copy(
                         livenessStage = LivenessStage.WAITING_FOR_FACE,
                         lastReceipt = null,
-                        headline = prev.deviceInfo?.let { "Chấm công · ${it.name}" } ?: prev.headline,
+                        recentSuccessBanner = null,
+                        punchSuccessActive = false,
+                        headline = defaultKioskHeadline(),
                         message = "Sẵn sàng lượt tiếp theo. Đưa khuôn mặt vào khung.",
+                        isWarning = false,
                         isError = false,
                     )
                 }
@@ -996,7 +1488,10 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
     override fun onCleared() {
         super.onCleared()
         autoResetJob?.cancel()
+        successBannerJob?.cancel()
         pendingPollJob?.cancel()
+        locationTracker.stopUpdates()
+        feedback.shutdown()
         engine?.close()
     }
 
@@ -1004,12 +1499,18 @@ class AttendanceViewModel(application: Application) : AndroidViewModel(applicati
         private val VN_ZONE: ZoneId = ZoneId.of("Asia/Ho_Chi_Minh")
         private val VN_FORMATTER: DateTimeFormatter =
             DateTimeFormatter.ofPattern("HH:mm:ss 'ngày' dd/MM/yyyy", Locale("vi", "VN"))
+        private val VN_SHORT_TIME_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("HH:mm:ss", Locale("vi", "VN"))
 
         private fun sortEmployeesForEnrollment(list: List<EmployeeOption>): List<EmployeeOption> =
             list.sortedWith(compareBy<EmployeeOption> { it.hasFace }.thenBy { it.code })
 
         fun formatVnTime(isoUtc: String): String =
             runCatching { Instant.parse(isoUtc).atZone(VN_ZONE).format(VN_FORMATTER) }.getOrDefault(isoUtc)
+
+        fun formatVnShortTime(isoUtc: String): String =
+            runCatching { Instant.parse(isoUtc).atZone(VN_ZONE).format(VN_SHORT_TIME_FORMATTER) }
+                .getOrDefault(Instant.now().atZone(VN_ZONE).format(VN_SHORT_TIME_FORMATTER))
 
         fun directionLabel(direction: String): String = when (direction) {
             "both" -> "Vào / Ra"
