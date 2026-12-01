@@ -1,0 +1,14 @@
+.DS_Store
+Thumbs.db
+.gradle/
+build/
+app/build/
+local.properties
+*.onnx
+*.keystore
+*.jks
+.env
+.env.*
+.idea/
+.vscode/
+dist/
