@@ -72,6 +72,12 @@ class SecureStore(context: Context) {
         return PinHash.verify(pin, bytes)
     }
 
+    var voiceGreetingEnabled: Boolean
+        get() = prefs.getBoolean(KEY_VOICE_GREETING_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_VOICE_GREETING_ENABLED, value).apply()
+        }
+
     private fun getOrCreateSecretKey(): SecretKey {
         val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val existing = keyStore.getKey(KEYSTORE_ALIAS, null) as? SecretKey
@@ -95,6 +101,7 @@ class SecureStore(context: Context) {
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_TOKEN_CIPHERTEXT = "device_token_gcm"
         private const val KEY_ADMIN_PIN_HASH = "admin_pin_hash"
+        private const val KEY_VOICE_GREETING_ENABLED = "voice_greeting_enabled"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEYSTORE_ALIAS = "tad_attend_device_token_v1"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"

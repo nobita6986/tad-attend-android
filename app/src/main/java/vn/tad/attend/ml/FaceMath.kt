@@ -12,6 +12,9 @@ data class MatchCandidate(
 
 sealed class MatchOutcome {
     data class Matched(val candidate: MatchCandidate, val margin: Double?) : MatchOutcome()
+    data class Ambiguous(val first: MatchCandidate, val second: MatchCandidate) : MatchOutcome() {
+        val margin: Double get() = first.score - second.score
+    }
     data class Uncertain(val bestScore: Double?, val margin: Double?) : MatchOutcome()
 }
 
@@ -162,13 +165,14 @@ object FaceMath {
             .sortedByDescending { it.score }
 
         val top = ranked.first()
-        val margin = if (ranked.size >= 2) top.score - ranked[1].score else null
+        val second = ranked.getOrNull(1)
+        val margin = if (second != null) top.score - second.score else null
         val passesScore = top.score >= minScore
         val passesMargin = margin == null || margin >= minMargin
-        return if (passesScore && passesMargin) {
-            MatchOutcome.Matched(top, margin)
-        } else {
-            MatchOutcome.Uncertain(top.score, margin)
+        return when {
+            passesScore && passesMargin -> MatchOutcome.Matched(top, margin)
+            passesScore && second != null -> MatchOutcome.Ambiguous(first = top, second = second)
+            else -> MatchOutcome.Uncertain(top.score, margin)
         }
     }
 }

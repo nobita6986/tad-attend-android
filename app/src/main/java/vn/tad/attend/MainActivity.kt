@@ -20,8 +20,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        viewModel.onAppResumed()
+    }
+
     override fun onStop() {
         super.onStop()
         viewModel.lockAdmin()
+        viewModel.onAppStopped()
     }
 }
