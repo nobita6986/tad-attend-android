@@ -572,7 +572,7 @@ private fun KioskScreen(
 
                     // P1.5: Floating green celebration pill at bottom of camera frame for 4 seconds
                     val banner = ui.recentSuccessBanner
-                    AnimatedVisibility(
+                    androidx.compose.animation.AnimatedVisibility(
                         visible = banner != null,
                         enter = fadeIn() + scaleIn(initialScale = 0.9f),
                         exit = fadeOut(),
